@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Superposition Visualizer</title>
+<style>
+  :root {
+    --bg: #07080d; --panel: #10121b; --line: #232737; --fg: #e8e6f0; --muted: #8b8ca3;
+    --accent: #9d8cff; --rec: #ff5a6e;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; max-width: 1600px; margin: 0 auto; }
+  .stage { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; overflow: hidden; }
+  canvas { width: 100%; height: 100%; display: block; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+  .group { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .group > span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+  button, select, label.file { font: inherit; color: var(--fg); background: #1a1d2b; border: 1px solid var(--line);
+    border-radius: 4px; padding: 6px 10px; cursor: pointer; }
+  button:hover, select:hover, label.file:hover { border-color: var(--accent); }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.on { background: var(--accent); color: #0b0a18; border-color: var(--accent); }
+  button.rec.on { background: var(--rec); border-color: var(--rec); }
+  input[type=file] { display: none; }
+  audio { height: 34px; flex: 1 1 280px; min-width: 0; }
+  .readout { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .readout b { color: var(--fg); font-weight: 600; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .status { color: var(--accent); font-size: 13px; min-height: 1.2em; }
+  /* invisible dropdown laid exactly over the canvas text "Δt = … ms": click it to pick the window */
+  #dtSel { position: absolute; opacity: 0; cursor: pointer; padding: 0; border: 0; margin: 0; font-size: 16px; }
+  #dtSel option { background: #1a1d2b; color: #e8e6f0; }
+</style>
+</head>
+<body>
+<main>
+  <div class="stage"><canvas id="cv" width="1920" height="1080"></canvas>
+    <select id="dtSel" aria-label="Window length (Δt)" title="Click to change the window length">
+      <option value="512">Δt = 10.7 ms</option><option value="1024">Δt = 21.3 ms</option>
+      <option value="2048">Δt = 42.7 ms</option><option value="4096" selected>Δt = 85.3 ms</option>
+      <option value="8192">Δt = 170.7 ms</option><option value="16384">Δt = 341.3 ms</option>
+    </select></div>
+
+  <div class="bar">
+    <div class="group">
+      <span>Source</span>
+      <label class="file" for="fileIn">Open audio file</label>
+      <input id="fileIn" type="file" accept="audio/*,video/*">
+      <button id="micBtn">Live mic</button>
+      <button id="demoBtn">Test tone</button>
+    </div>
+    <audio id="player" controls></audio>
+  </div>
+
+  <div class="bar">
+    <div class="group">
+      <span>Window</span>
+      <button id="winDown" aria-label="Shorter window">&minus;</button>
+      <select id="winSel">
+        <option value="512">512</option><option value="1024">1024</option>
+        <option value="2048">2048</option><option value="4096" selected>4096</option>
+        <option value="8192">8192</option><option value="16384">16384</option>
+      </select>
+      <button id="winUp" aria-label="Longer window">+</button>
+      <span class="readout" id="winReadout"></span>
+    </div>
+    <div class="group">
+      <span>String</span>
+      <select id="strSel">
+        <option value="auto" selected>Auto (follow pitch)</option>
+        <option value="196">G string</option>
+        <option value="293.66">D string</option>
+        <option value="440">A string</option>
+        <option value="659.25">E string</option>
+      </select>
+    </div>
+    <div class="group">
+      <span>Show</span>
+      <button id="lblBtn" class="on">Labels</button>
+      <button id="specBtn" class="on">Spectrogram</button>
+      <button id="modesBtn" class="on">Single modes</button>
+    </div>
+    <div class="group">
+      <button id="recBtn" class="rec">Record video</button>
+    </div>
+  </div>
+  <div class="status" id="status"></div>
+  <div class="hint">Keys: Space play/pause &middot; [ and ] change window &middot; L labels &middot; R record. Mic needs Chrome or Edge; allow access when asked. Use headphones with the mic so the speakers don't feed back.</div>
+</main>
+
+<script>
+(() => {
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  const $ = id => document.getElementById(id);
+  const statusEl = $('status');
+  const setStatus = s => statusEl.textContent = s;
+
+  // ---------- audio graph ----------
+  let ac = null, analyser = null, pitchAn = null, recDest = null;
+  let srcNode = null, mediaSrc = null, micStream = null, demoNodes = null;
+  let freqData = null, timeData = null;
+  const player = $('player');
+
+  function ensureAudio() {
+    if (ac) return;
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    analyser = ac.createAnalyser();
+    analyser.smoothingTimeConstant = 0;
+    analyser.minDecibels = -100; analyser.maxDecibels = -20;
+    pitchAn = ac.createAnalyser(); pitchAn.fftSize = 4096; pitchAn.smoothingTimeConstant = 0;
+    recDest = ac.createMediaStreamDestination();
+    setWindow(+$('winSel').value);
+    timeData = new Float32Array(analyser.fftSize);
+  }
+
+  function disconnectSource() {
+    if (srcNode) { try { srcNode.disconnect(); } catch (e) {} }
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+    if (demoNodes) { demoNodes.forEach(n => { try { n.stop ? n.stop() : 0; n.disconnect(); } catch (e) {} }); demoNodes = null; }
+    $('micBtn').classList.remove('on'); $('demoBtn').classList.remove('on');
+    srcNode = null;
+  }
+
+  function route(node, toSpeakers) {
+    node.connect(analyser); node.connect(pitchAn); node.connect(recDest);
+    if (toSpeakers) node.connect(ac.destination);
+    srcNode = node;
+  }
+
+  $('fileIn').addEventListener('change', e => {
+    const f = e.target.files[0]; if (!f) return;
+    ensureAudio(); disconnectSource();
+    player.src = URL.createObjectURL(f);
+    if (!mediaSrc) mediaSrc = ac.createMediaElementSource(player);
+    route(mediaSrc, true);
+    ac.resume(); player.play();
+    setStatus('Playing: ' + f.name);
+  });
+
+  $('micBtn').addEventListener('click', async () => {
+    ensureAudio();
+    if ($('micBtn').classList.contains('on')) { disconnectSource(); setStatus('Mic off'); return; }
+    disconnectSource(); player.pause();
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: {
+        echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      route(ac.createMediaStreamSource(micStream), false);
+      await ac.resume();
+      $('micBtn').classList.add('on'); setStatus('Listening to the microphone');
+    } catch (err) {
+      setStatus('Could not open the mic: ' + err.message + '. Open this file in Chrome and allow microphone access.');
+    }
+  });
+
+  // A violin-like test tone: D string harmonics, then the open string
+  $('demoBtn').addEventListener('click', () => {
+    ensureAudio();
+    if ($('demoBtn').classList.contains('on')) { disconnectSource(); setStatus(''); return; }
+    disconnectSource(); player.pause();
+    const t0 = ac.currentTime + 0.05, D = 293.66;
+    const seq = [[2,1],[3,1],[4,1],[5,1],[0,2.5]]; // harmonic number (0 = open string), seconds
+    const out = ac.createGain(); out.gain.value = 0.25; demoNodes = [out];
+    let t = t0;
+    for (const [k, dur] of seq) {
+      const parts = k ? [[k, 1]] : [1,2,3,4,5,6,7,8].map(n => [n, 1 / n]);
+      for (const [n, a] of parts) {
+        const o = ac.createOscillator(), g = ac.createGain();
+        o.frequency.value = D * n; o.connect(g); g.connect(out);
+        g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(a * 0.5, t + 0.08);
+        g.gain.setValueAtTime(a * 0.5, t + dur - 0.15); g.gain.linearRampToValueAtTime(0, t + dur);
+        o.start(t); o.stop(t + dur + 0.05); demoNodes.push(o, g);
+      }
+      t += dur;
+    }
+    route(out, true); ac.resume();
+    $('demoBtn').classList.add('on'); setStatus('Test tone: D string harmonics 2, 3, 4, 5, then the open string');
+    setTimeout(() => { if ($('demoBtn').classList.contains('on')) { disconnectSource(); setStatus(''); } }, (t - t0) * 1000 + 300);
+  });
+
+  // ---------- window size (the uncertainty control) ----------
+  const sizes = [512, 1024, 2048, 4096, 8192, 16384];
+  function setWindow(n) {
+    $('winSel').value = n; $('dtSel').value = n;
+    if (analyser) { analyser.fftSize = n; freqData = new Float32Array(analyser.frequencyBinCount); timeData = new Float32Array(n); }
+    const fs = ac ? ac.sampleRate : 48000;
+    $('winReadout').innerHTML = `&Delta;t <b>${(1000 * n / fs).toFixed(1)} ms</b> &middot; &Delta;f <b>${(fs / n).toFixed(1)} Hz</b>`;
+  }
+  $('winSel').addEventListener('change', e => setWindow(+e.target.value));
+  $('dtSel').addEventListener('change', e => { setWindow(+e.target.value); e.target.blur(); });
+  const stepWin = d => { const i = sizes.indexOf(+$('winSel').value); setWindow(sizes[Math.max(0, Math.min(sizes.length - 1, i + d))]); };
+  $('winDown').onclick = () => stepWin(-1);
+  $('winUp').onclick = () => stepWin(1);
+  setWindow(4096);
+
+  const toggles = { lbl: true, spec: true, modes: true };
+  for (const k of ['lbl', 'spec', 'modes']) {
+    $(k + 'Btn').onclick = () => { toggles[k] = !toggles[k]; $(k + 'Btn').classList.toggle('on', toggles[k]); };
+  }
+
+  // ---------- pitch detection (normalized autocorrelation) ----------
+  function detectPitch(buf, fs) {
+    let rms = 0; for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+    rms = Math.sqrt(rms / buf.length); if (rms < 0.004) return 0;
+    const minLag = Math.floor(fs / 2200), maxLag = Math.floor(fs / 180), n = buf.length - maxLag, st = buf.length > 4096 ? 4 : 1;
+    if (n < 64) return 0;
+    const r = new Float32Array(maxLag + 2);
+    for (let lag = minLag; lag <= maxLag + 1; lag++) {
+      let s = 0, e1 = 0, e2 = 0;
+      for (let i = 0; i < n; i += st) { const a = buf[i], b = buf[i + lag]; s += a * b; e1 += a * a; e2 += b * b; }
+      r[lag] = s / Math.sqrt(e1 * e2 + 1e-12);
+    }
+    let best = 0; for (let l = minLag; l <= maxLag; l++) best = Math.max(best, r[l]);
+    if (best < 0.75) return 0;
+    for (let l = minLag + 1; l <= maxLag; l++) {
+      if (r[l] >= 0.92 * best && r[l] >= r[l - 1] && r[l] >= r[l + 1]) {
+        const a = r[l - 1], b = r[l], c = r[l + 1], d = a - 2 * b + c;
+        const shift = d ? 0.5 * (a - c) / d : 0;
+        return fs / (l + shift);
+      }
+    }
+    return 0;
+  }
+  const NOTE = ['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B'];
+  function noteName(f) {
+    const m = 69 + 12 * Math.log2(f / 440), r = Math.round(m), cents = Math.round(100 * (m - r));
+    return `${NOTE[(r % 12 + 12) % 12]}${Math.floor(r / 12) - 1}  ${cents >= 0 ? '+' : ''}${cents}¢`;
+  }
+
+  // ---------- drawing ----------
+  const NMODES = 12;
+  const amps = new Float32Array(NMODES + 1);
+  let peak = 1e-3, f0Smooth = 0, refF = 0, lastPitch = 0;
+  const modeColor = k => `hsl(${(250 - (k - 1) * 22 + 360) % 360}, 90%, 65%)`;
+
+  const specH = Math.round(H * 0.26), specY = H - specH;
+  const spec = document.createElement('canvas'); spec.width = W; spec.height = specH;
+  const sctx = spec.getContext('2d');
+  sctx.fillStyle = '#000'; sctx.fillRect(0, 0, W, specH);
+  const FMIN = 150, FMAX = 6000;
+  const rowFreq = new Float32Array(specH);
+  for (let y = 0; y < specH; y++) rowFreq[y] = FMIN * Math.pow(FMAX / FMIN, 1 - y / (specH - 1));
+  // magma-like colormap
+  const stops = [[0,0,0,4],[.25,59,15,112],[.5,140,41,129],[.7,222,73,104],[.85,254,159,109],[1,252,253,191]];
+  const cmap = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const v = i / 255; let j = 0; while (j < stops.length - 2 && v > stops[j + 1][0]) j++;
+    const [a, b] = [stops[j], stops[j + 1]], t = (v - a[0]) / (b[0] - a[0]);
+    for (let c = 0; c < 3; c++) cmap[i * 3 + c] = a[c + 1] + t * (b[c + 1] - a[c + 1]);
+  }
+  const col = sctx.createImageData(2, specH);
+
+  function binDb(f, fs) {
+    const bw = fs / analyser.fftSize, b = f / bw, i = Math.floor(b);
+    if (i < 1 || i >= freqData.length - 1) return -140;
+    return freqData[i] + (freqData[i + 1] - freqData[i]) * (b - i);
+  }
+  // Zero-padded FFT of the same window (Blackman), used to find peaks precisely.
+  // Padding does not add information; it samples the spectrum finely enough to show
+  // the dip between two close notes. The spectrogram still uses the browser's FFT.
+  const fftCache = {};
+  function fftTables(P) {
+    if (fftCache[P]) return fftCache[P];
+    const rev = new Uint32Array(P), bits = Math.log2(P);
+    for (let i = 0; i < P; i++) { let r = 0, x = i; for (let b = 0; b < bits; b++) { r = (r << 1) | (x & 1); x >>= 1; } rev[i] = r; }
+    const cos = new Float32Array(P / 2), sin = new Float32Array(P / 2);
+    for (let i = 0; i < P / 2; i++) { cos[i] = Math.cos(2 * Math.PI * i / P); sin[i] = -Math.sin(2 * Math.PI * i / P); }
+    return (fftCache[P] = { rev, cos, sin, re: new Float32Array(P), im: new Float32Array(P), db: new Float32Array(P / 2) });
+  }
+  function paddedSpectrum(buf) {
+    const N = buf.length, P = Math.max(2 * N, 8192), T = fftTables(P), { rev, cos, sin, re, im, db } = T;
+    re.fill(0); im.fill(0);
+    let wsum = 0;
+    for (let i = 0; i < N; i++) {
+      const w = 0.42 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1)) + 0.08 * Math.cos(4 * Math.PI * i / (N - 1));
+      re[rev[i]] = buf[i] * w; wsum += w;
+    }
+    for (let size = 2; size <= P; size <<= 1) {
+      const half = size >> 1, step = P / size;
+      for (let st = 0; st < P; st += size) for (let j = 0; j < half; j++) {
+        const k = j * step, a = st + j, b = a + half;
+        const tr = re[b] * cos[k] - im[b] * sin[k], ti = re[b] * sin[k] + im[b] * cos[k];
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+      }
+    }
+    for (let i = 0; i < P / 2; i++) db[i] = 20 * Math.log10(Math.hypot(re[i], im[i]) / wsum + 1e-12);
+    return { db, bw: (ac ? ac.sampleRate : 48000) / P };
+  }
+
+  function findPeaks(fs) {
+    const sp = paddedSpectrum(timeData), bw = sp.bw, d = sp.db, binW = fs / analyser.fftSize;
+    const lo = Math.max(2, Math.floor(FMIN / bw)), hi = Math.min(d.length - 3, Math.ceil(FMAX / bw));
+    let gmax = -200; for (let i = lo; i <= hi; i++) gmax = Math.max(gmax, d[i]);
+    if (gmax < -72) return [];
+    const cands = [];
+    for (let i = lo; i <= hi; i++) if (d[i] > gmax - 40 && d[i] >= d[i - 1] && d[i] > d[i + 1]) cands.push(i);
+    cands.sort((a, b) => d[b] - d[a]);
+    const out = [];
+    for (const i of cands) {
+      let l = i, r = i;   // measured -6 dB width: the frequency uncertainty of this peak
+      while (l > lo && d[l - 1] > d[i] - 6 && d[l - 1] <= d[l]) l--;
+      while (r < hi && d[r + 1] > d[i] - 6 && d[r + 1] <= d[r]) r++;
+      const a = d[i - 1], b = d[i], c = d[i + 1], den = a - 2 * b + c;
+      const f = (i + (den ? 0.5 * (a - c) / den : 0)) * bw;
+      if (out.some(p => Math.abs(p.f - f) < 0.5 * binW)) continue;
+      out.push({ f, width: Math.max(binW, (r - l + 1) * bw), lin: Math.pow(10, d[i] / 20) });
+      if (out.length >= 16) break;
+    }
+    return out;
+  }
+
+  // V3 math. Everything the window measures becomes a wave on the string:
+  //  - each FFT peak is a wave with n = f / f_string half-wavelengths (whole numbers = modes)
+  //  - long window: the last notes are still inside the window, so their waves stay on the string
+  //  - short window: each peak is wide in frequency, drawn as a spread of waves that sums to a wave packet
+  //  - two close peaks of the same mode drift in phase at their real difference |f1 - f2|,
+  //    so the white sum beats at the same rate you hear
+  const SPREAD = 4;   // same visual scale factor for every window size
+  let comps = [], lastRef = 0, lastFrame = 0;
+
+  function analyse(tNow) {
+    const dt = lastFrame ? Math.min(0.1, (tNow - lastFrame) / 1000) : 1 / 60; lastFrame = tNow;
+    if (!ac || !srcNode) {
+      comps.forEach(c => { c.a *= 0.95; c.ph += 2 * Math.PI * c.rate * dt; }); comps = comps.filter(c => c.a > 0.02);
+      for (let k = 1; k <= NMODES; k++) amps[k] *= 0.95; return;
+    }
+    const fs = ac.sampleRate;
+    analyser.getFloatFrequencyData(freqData);
+    analyser.getFloatTimeDomainData(timeData);          // pitch from the same window as everything else
+    const p = detectPitch(timeData, fs);
+    if (p) { f0Smooth = f0Smooth && Math.abs(p / f0Smooth - 1) < 0.03 ? f0Smooth * 0.7 + p * 0.3 : p; lastPitch = performance.now(); }
+    else if (performance.now() - lastPitch > 300) f0Smooth = 0;
+    const peaks = findPeaks(fs);
+    const strSel = $('strSel').value;
+    if (strSel === 'auto') {
+      const mx0 = Math.max(0, ...peaks.map(q => q.lin));
+      const strong = peaks.filter(q => q.lin > mx0 * 0.2).map(q => q.f);
+      refF = f0Smooth || lastRef || (strong.length ? Math.min(...strong) : 0);
+      if (f0Smooth) lastRef = f0Smooth;
+    } else refF = +strSel;
+
+    const mx = Math.max(0, ...peaks.map(q => q.lin));
+    peak = Math.max(peak * 0.995, mx, 1e-3);
+    const next = [];
+    if (refF && mx > 0.002) for (const q of peaks) {
+      const a = Math.pow(q.lin / peak, 0.55), n = q.f / refF;
+      if (a < 0.05 || n < 0.5 || n > NMODES + 0.5) continue;
+      next.push({ f: q.f, n, k: Math.max(1, Math.round(n)), a, sn: 0.5 * q.width / refF });
+    }
+    // beat offsets: peaks sharing a mode number move relative to their group's average frequency
+    for (const c of next) {
+      const g = next.filter(o => o.k === c.k), mean = g.reduce((s, o) => s + o.f, 0) / g.length;
+      const det = c.f - mean;
+      c.rate = 0.45 * c.n + (Math.abs(det) < 15 ? det : 0);
+      const prev = comps.reduce((best, o) => {
+        const d = Math.abs(o.f - c.f); return d < Math.max(4, 0.02 * c.f) && (!best || d < best.d) ? { o, d } : best;
+      }, null);
+      c.ph = prev ? prev.o.ph + 2 * Math.PI * c.rate * dt : c.k * 0.7;
+      if (prev) c.a = prev.o.a + (c.a - prev.o.a) * 0.6;
+    }
+    next.sort((p, q) => q.a - p.a); next.length = Math.min(next.length, 8);
+    comps = next;
+    for (let k = 1; k <= NMODES; k++) amps[k] = Math.max(0, ...comps.filter(c => c.k === k).map(c => c.a));
+
+    // spectrogram column
+    const d = col.data;
+    for (let y = 0; y < specH; y++) {
+      const v = Math.max(0, Math.min(255, ((binDb(rowFreq[y], fs) + 100) / 75) * 255)) | 0;
+      for (let x = 0; x < 2; x++) { const o = (y * 2 + x) * 4; d[o] = cmap[v * 3]; d[o + 1] = cmap[v * 3 + 1]; d[o + 2] = cmap[v * 3 + 2]; d[o + 3] = 255; }
+    }
+    sctx.drawImage(spec, -2, 0); sctx.putImageData(col, W - 2, 0);
+  }
+
+  function bundle(c, rank) {
+    const sig = c.sn * SPREAD;
+    if (rank >= 4) return [{ n: c.n, w: 1, solo: true }];   // only the strongest waves get a drawn spread
+    if (sig < 0.05) return [{ n: c.n, w: 1, solo: true }];
+    const M = 5, out = []; let tot = 0;
+    for (let j = 0; j < M; j++) {
+      const z = -2.5 + 5 * j / (M - 1), w = Math.exp(-0.5 * z * z);
+      out.push({ n: Math.max(0.3, c.n + z * sig), w }); tot += w;
+    }
+    out.forEach(o => o.w /= tot); return out;
+  }
+  const pin = u => { const s = Math.min(1, Math.min(u, 1 - u) / 0.04); return s * s * (3 - 2 * s); };
+  const PIN = Float32Array.from({ length: 361 }, (_, i) => pin(i / 360));
+  // waves live on their own layer so the motion trails never smear the text
+  const wl = document.createElement('canvas'); wl.width = W; wl.height = H;
+  const wctx = wl.getContext('2d');
+
+  function strokeWave(g, fn, color, width, alpha, x0, x1, yMid) {
+    g.beginPath();
+    const steps = 360;
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps, x = x0 + u * (x1 - x0), y = yMid - fn(u);
+      i ? g.lineTo(x, y) : g.moveTo(x, y);
+    }
+    g.globalAlpha = alpha; g.strokeStyle = color; g.lineWidth = width; g.stroke();
+  }
+
+  function draw(t) {
+    analyse(t);
+    const showSpec = toggles.spec;
+    const top = 0, bottom = showSpec ? specY : H, g = wctx;
+    g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+    g.fillStyle = 'rgba(0,0,0,0.38)'; g.fillRect(0, top, W, H); // motion trails
+    const x0 = W * 0.08, x1 = W * 0.92, yMid = (top + bottom) / 2, A = (bottom - top) * 0.36;
+
+    // string end points
+    g.globalAlpha = 1; g.fillStyle = '#555a73';
+    g.fillRect(x0 - 6, yMid - 40, 4, 80); g.fillRect(x1 + 2, yMid - 40, 4, 80);
+
+    g.globalCompositeOperation = 'lighter';
+    const STEPS = 360, sum = new Float32Array(STEPS + 1), shp = new Float32Array(STEPS + 1);
+    let total = 0;
+    const rankOf = new Map([...comps].sort((p, q) => q.a - p.a).map((c, i) => [c, i]));
+    for (const c of [...comps].sort((p, q) => q.n - p.n)) {
+      const osc = Math.cos(c.ph) / Math.sqrt(Math.max(1, c.n)), c0 = c.n * Math.PI / 2;
+      total += c.a / Math.sqrt(Math.max(1, c.n));
+      const bs = bundle(c, rankOf.get(c)), centre = bs[bs.length >> 1];
+      for (const b of bs) {
+        for (let i = 0; i <= STEPS; i++) { const u = i / STEPS; shp[i] = Math.sin(b.n * Math.PI * (u - 0.5) + c0) * PIN[i]; sum[i] += b.w * c.a * shp[i] * osc; }
+        if (toggles.modes) {
+          const fn = u => A * c.a * shp[Math.round(u * STEPS)] * osc, wm = b.solo ? 1 : Math.min(1, b.w * 4);
+          if (b === centre) strokeWave(g, fn, modeColor(c.n), 14, 0.08 * c.a, x0, x1, yMid);
+          strokeWave(g, fn, modeColor(b.n), 3, 0.75 * c.a * wm, x0, x1, yMid);
+        }
+      }
+    }
+    // the superposition: sum of all waves
+    const norm = total > 1 ? 1 / total : 1;
+    const sumFn = u => A * sum[Math.round(u * STEPS)] * norm * 1.1;
+    strokeWave(g, sumFn, '#ffffff', 22, 0.07, x0, x1, yMid);
+    strokeWave(g, sumFn, '#ffffff', 9, 0.16, x0, x1, yMid);
+    strokeWave(g, sumFn, '#ffffff', 3, 0.95, x0, x1, yMid);
+    g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+
+    ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(wl, 0, 0);
+    if (showSpec) {
+      ctx.drawImage(spec, 0, specY);
+      ctx.fillStyle = '#1b1e2c'; ctx.fillRect(0, specY - 2, W, 2);
+    }
+
+    if (toggles.lbl) drawLabels(bottom); else $('dtSel').style.display = 'none';
+    requestAnimationFrame(draw);
+  }
+
+  // keep the invisible Δt dropdown sitting exactly on top of the "Δt = … ms" text, at any page size
+  function placeDtSel(textW) {
+    const el = $('dtSel'), sx = 100 / 1920, sy = 100 / 1080;
+    el.style.display = '';
+    el.style.left = (48 - 4) * sx + '%'; el.style.top = (86 - 4) * sy + '%';
+    el.style.width = (textW + 8) * sx + '%'; el.style.height = (30 + 12) * sy + '%';
+  }
+
+  function drawLabels(bottom) {
+    const fs = ac ? ac.sampleRate : 48000, n = +$('winSel').value;
+    const dt = 1000 * n / fs, df = fs / n;
+    ctx.font = '600 34px system-ui, "Segoe UI", sans-serif'; ctx.fillStyle = '#e8e6f0'; ctx.textBaseline = 'top';
+    ctx.fillText(`Window ${n} samples`, 48, 40);
+    ctx.font = '30px system-ui, "Segoe UI", sans-serif'; ctx.fillStyle = '#a9a8c4';
+    ctx.fillText(`Δt = ${dt.toFixed(1)} ms     Δf = ${df.toFixed(1)} Hz`, 48, 86);
+    placeDtSel(ctx.measureText(`Δt = ${dt.toFixed(1)} ms`).width);
+    const longWin = n >= 4096;
+    ctx.fillStyle = longWin ? '#9d8cff' : '#ffb36b';
+    ctx.fillText(longWin ? 'Long window: sharp pitch, blurry timing' : 'Short window: sharp timing, blurry pitch', 48, 128);
+
+    ctx.textAlign = 'right'; ctx.fillStyle = '#e8e6f0'; ctx.font = '600 34px system-ui, "Segoe UI", sans-serif';
+    ctx.fillText(f0Smooth ? noteName(f0Smooth) : '—', W - 48, 40);
+    ctx.font = '30px system-ui, "Segoe UI", sans-serif'; ctx.fillStyle = '#a9a8c4';
+    ctx.fillText(f0Smooth ? `${f0Smooth.toFixed(1)} Hz` : 'no clear pitch', W - 48, 86);
+    // mode legend
+    let x = W - 48; ctx.font = '26px system-ui, "Segoe UI", sans-serif';
+    for (let k = NMODES; k >= 1; k--) {
+      ctx.globalAlpha = 0.25 + 0.75 * Math.min(1, amps[k] * 1.5);
+      ctx.fillStyle = modeColor(k); ctx.fillText(String(k), x, 130); x -= k >= 10 ? 46 : 34;
+    }
+    ctx.globalAlpha = 1; ctx.fillStyle = '#a9a8c4'; ctx.fillText('modes', x - 6, 130);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff'; ctx.fillText('white = superposition (sum of all modes)', 48, bottom - 52);
+    if (toggles.spec) {
+      ctx.font = '22px system-ui, "Segoe UI", sans-serif'; ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      for (const f of [200, 500, 1000, 2000, 5000]) {
+        const y = specY + (1 - Math.log(f / FMIN) / Math.log(FMAX / FMIN)) * (specH - 1);
+        ctx.fillText(f >= 1000 ? f / 1000 + ' kHz' : f + ' Hz', 16, y - 11);
+      }
+      ctx.textAlign = 'right'; ctx.fillText('frequency vs time →', W - 16, specY + 10); ctx.textAlign = 'left';
+    }
+  }
+  requestAnimationFrame(draw);
+
+  // ---------- recording ----------
+  let recorder = null, chunks = [];
+  function pickMime() {
+    const opts = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+    return opts.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+  }
+  $('recBtn').onclick = () => {
+    if (recorder) { recorder.stop(); return; }
+    ensureAudio();
+    const stream = cv.captureStream(60);
+    recDest.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
+    const mime = pickMime();
+    try { recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 16e6 }); }
+    catch (e) { setStatus('Recording is not supported in this browser. Use Chrome or Edge.'); return; }
+    chunks = [];
+    recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+    recorder.onstop = () => {
+      const type = recorder.mimeType || mime, ext = type.includes('mp4') ? 'mp4' : 'webm';
+      const url = URL.createObjectURL(new Blob(chunks, { type }));
+      const a = document.createElement('a');
+      a.href = url; a.download = `visualizer_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${ext}`;
+      document.body.appendChild(a); a.click(); a.remove();
+      recorder = null; $('recBtn').classList.remove('on'); $('recBtn').textContent = 'Record video';
+      setStatus(`Saved ${ext.toUpperCase()} to your Downloads folder`);
+    };
+    recorder.start(1000);
+    $('recBtn').classList.add('on'); $('recBtn').textContent = 'Stop recording';
+    setStatus('Recording the visualizer with its audio. Start playback now.');
+  };
+
+  // ---------- keyboard ----------
+  document.addEventListener('keydown', e => {
+    if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+    if (e.key === ' ') { e.preventDefault(); if (player.src) player.paused ? player.play() : player.pause(); }
+    else if (e.key === '[') stepWin(-1);
+    else if (e.key === ']') stepWin(1);
+    else if (e.key.toLowerCase() === 'l') $('lblBtn').click();
+    else if (e.key.toLowerCase() === 'r') $('recBtn').click();
+  });
+  player.addEventListener('play', () => ac && ac.resume());
+})();
+</script>
+</body>
+</html>
